@@ -182,6 +182,13 @@ async def handle_audio(message: Message):
 
 
 async def main():
+    logger.info(
+        "Settings: WHISPER_MODEL=%s, LANGUAGE=%s, MAX_CONCURRENT_REQUESTS=%s, ALLOWED_USERS=%s",
+        settings.WHISPER_MODEL.value,
+        settings.LANGUAGE,
+        settings.MAX_CONCURRENT_REQUESTS,
+        settings.ALLOWED_USERS,
+    )
     logger.info("Запуск polling...")
     await bot.delete_webhook(drop_pending_updates=True)
     await bot.set_my_commands([BotCommand(command="start", description="Начать работу")])

@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import mimetypes
 import os
 import sys
 import tempfile
@@ -13,7 +14,7 @@ from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramRetryAfter
 from aiogram.filters import CommandStart
 from aiogram.methods import GetUpdates
-from aiogram.types import BotCommand, Message, User
+from aiogram.types import Audio, BotCommand, Message, User, VideoNote, Voice
 from groq import AsyncGroq, omit
 from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -93,6 +94,22 @@ async def _retry_get_updates(make_request, bot, method):
             await asyncio.sleep(error.retry_after)
 
 
+def _get_audio_suffix(media: Audio | Voice | VideoNote, file_path: str | None) -> str:
+    suffix = Path(getattr(media, "file_name", None) or "").suffix
+    if not suffix:
+        suffix = Path(file_path or "").suffix
+    if not suffix:
+        suffix = mimetypes.guess_extension(getattr(media, "mime_type", None) or "") or ""
+    if not suffix:
+        if isinstance(media, Voice):
+            suffix = ".ogg"
+        elif isinstance(media, VideoNote):
+            suffix = ".mp4"
+    if suffix.lower() == ".oga":
+        suffix = ".ogg"
+    return suffix
+
+
 @asynccontextmanager
 async def _tmp_audio_file(suffix: str = ""):
     tmp = tempfile.NamedTemporaryFile(delete=False, suffix=suffix)
@@ -158,7 +175,7 @@ async def handle_audio(message: Message):
             return
 
         try:
-            suffix = Path(file_info.file_path or "").suffix
+            suffix = _get_audio_suffix(media, file_info.file_path)
             async with _tmp_audio_file(suffix=suffix) as file_path:
                 try:
                     await bot.download_file(file_info.file_path, file_path)

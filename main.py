@@ -5,17 +5,18 @@ import sys
 import tempfile
 
 from contextlib import asynccontextmanager
+from enum import StrEnum
+from pathlib import Path
 
 from aiogram import Bot, Dispatcher, F
-from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
+from aiogram.exceptions import TelegramRetryAfter
 from aiogram.filters import CommandStart
-from aiogram.types import Message, User
-from groq import AsyncGroq
-from pydantic import SecretStr
+from aiogram.methods import GetUpdates
+from aiogram.types import BotCommand, Message, User
+from groq import AsyncGroq, omit
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
-
-MAX_FILE_SIZE = 25 * 1024 * 1024
 
 
 class UserFormatter(logging.Formatter):
@@ -35,21 +36,19 @@ class UserFormatter(logging.Formatter):
         return super().format(record)
 
 
-handler = logging.StreamHandler(sys.stdout)
-handler.setFormatter(
-    UserFormatter(
-        fmt="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
-        datefmt="%Y-%m-%d %H:%M:%S",
-    )
-)
-logging.basicConfig(level=logging.INFO, handlers=[handler])
-logger = logging.getLogger(__name__)
+class WhisperModel(StrEnum):
+    LARGE_V3 = "whisper-large-v3"
+    LARGE_V3_TURBO = "whisper-large-v3-turbo"
 
 
 class Settings(BaseSettings):
     BOT_TOKEN: SecretStr
     ALLOWED_USERS: list[int] = []
     GROQ_API_KEY: SecretStr
+    LOG_LEVEL: str = Field(default="info", pattern=r"(?i)^(debug|info|warning|error|critical)$")
+    LANGUAGE: str = Field(default="ru", pattern=r"^(?:[a-z]{2,3}|auto)$")
+    MAX_CONCURRENT_REQUESTS: int = Field(default=1, gt=0)
+    WHISPER_MODEL: WhisperModel = WhisperModel.LARGE_V3_TURBO
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",
@@ -63,17 +62,39 @@ if not settings.ALLOWED_USERS:
     raise ValueError("Пустой allowed_users. Ограничь доступ!")
 
 
-bot = Bot(
-    token=settings.BOT_TOKEN.get_secret_value(),
-    default=DefaultBotProperties(parse_mode=ParseMode.HTML),
+handler = logging.StreamHandler(sys.stdout)
+handler.setFormatter(
+    UserFormatter(
+        fmt="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+    )
 )
+logging.basicConfig(level=settings.LOG_LEVEL.upper(), handlers=[handler])
+logger = logging.getLogger(__name__)
+
+
+bot = Bot(token=settings.BOT_TOKEN.get_secret_value())
 dp = Dispatcher()
-semaphore = asyncio.Semaphore(1)
+semaphore = asyncio.Semaphore(settings.MAX_CONCURRENT_REQUESTS)
 groq = AsyncGroq(api_key=settings.GROQ_API_KEY.get_secret_value())
 
 
+@bot.session.middleware()
+async def _retry_get_updates(make_request, bot, method):
+    """Respect Telegram's retry_after instead of the polling backoff on 429."""
+    if not isinstance(method, GetUpdates):
+        return await make_request(bot, method)
+
+    while True:
+        try:
+            return await make_request(bot, method)
+        except TelegramRetryAfter as error:
+            logger.warning("getUpdates: повтор через %s с. по запросу Telegram", error.retry_after)
+            await asyncio.sleep(error.retry_after)
+
+
 @asynccontextmanager
-async def _tmp_audio_file(suffix: str = ".ogg"):
+async def _tmp_audio_file(suffix: str = ""):
     tmp = tempfile.NamedTemporaryFile(delete=False, suffix=suffix)
     tmp_path = tmp.name
     tmp.close()
@@ -88,8 +109,8 @@ async def _get_transcription(file_path: str) -> str:
     with open(file_path, "rb") as audio_file:
         transcription = await groq.audio.transcriptions.create(
             file=(file_path, audio_file.read()),
-            model="whisper-large-v3-turbo",
-            language="ru",
+            model=settings.WHISPER_MODEL.value,
+            language=settings.LANGUAGE if settings.LANGUAGE != "auto" else omit,
             response_format="text",
         )
 
@@ -108,7 +129,7 @@ async def handle_start(message: Message):
     else:
         text += "\n\nПерешли мне голосовое сообщение, «кружок» или аудиофайл — я переведу их в текст."
 
-    await message.answer(text)
+    await message.answer(text, parse_mode=ParseMode.HTML)
 
 
 @dp.message(F.voice | F.video_note | F.audio)
@@ -125,27 +146,35 @@ async def handle_audio(message: Message):
 
     logger.info("Получено аудио от %s, длительность=%s сек", user, getattr(media, "duration", "unknown"))
 
-    if media.file_size is not None and media.file_size > MAX_FILE_SIZE:
-        await message.reply("Файл слишком большой: лимит — 25 МБ.")
-        return
-
     status_msg = await message.reply("⏳ В очереди на расшифровку...")
 
     async with semaphore:
         await status_msg.edit_text("🎙 Расшифровываю...")
-        file_info = await bot.get_file(media.file_id)
+        try:
+            file_info = await bot.get_file(media.file_id)
+        except Exception:
+            logger.exception("Не удалось получить файл от %s", user)
+            await status_msg.edit_text("⚠️ Не удалось скачать файл.", parse_mode=None)
+            return
 
         try:
-            async with _tmp_audio_file(suffix=".ogg") as file_path:
-                await bot.download_file(file_info.file_path, file_path)
+            suffix = Path(file_info.file_path or "").suffix
+            async with _tmp_audio_file(suffix=suffix) as file_path:
+                try:
+                    await bot.download_file(file_info.file_path, file_path)
+                except Exception:
+                    logger.exception("Не удалось скачать файл от %s", user)
+                    await status_msg.edit_text("⚠️ Не удалось скачать файл.", parse_mode=None)
+                    return
+
                 text = await _get_transcription(file_path)
 
             if len(text) <= 4096:
-                await status_msg.edit_text(text)
+                await status_msg.edit_text(text, parse_mode=None)
             else:
-                await status_msg.delete()
                 for i in range(0, len(text), 4096):
-                    await message.answer(text[i:i + 4096])
+                    await message.answer(text[i:i + 4096], parse_mode=None)
+                await status_msg.delete()
 
         except Exception as e:
             logger.exception("Ошибка при обработке аудио от %s", user)
@@ -155,6 +184,7 @@ async def handle_audio(message: Message):
 async def main():
     logger.info("Запуск polling...")
     await bot.delete_webhook(drop_pending_updates=True)
+    await bot.set_my_commands([BotCommand(command="start", description="Начать работу")])
     await dp.start_polling(bot)
 
 

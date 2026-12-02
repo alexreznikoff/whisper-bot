@@ -14,6 +14,8 @@ WORKDIR /app
 COPY pyproject.toml uv.lock .python-version ./
 RUN uv sync --locked --no-dev --no-install-project --no-cache
 
-COPY main.py .
+COPY app ./app
+COPY alembic.ini ./
+COPY migrations ./migrations
 
-CMD ["python", "main.py"]
+CMD ["python", "-m", "app.main"]

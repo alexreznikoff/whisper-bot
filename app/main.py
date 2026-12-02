@@ -2,80 +2,36 @@ import asyncio
 import logging
 import mimetypes
 import os
-import sys
 import tempfile
 
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
-from enum import StrEnum
 from pathlib import Path
 
-from aiogram import Bot, Dispatcher, F
-from aiogram.enums import ParseMode
+from aiogram import Bot, F
+from aiogram.enums import ChatType, ParseMode
 from aiogram.exceptions import TelegramRetryAfter
 from aiogram.filters import CommandStart
+from aiogram.filters.exception import ExceptionTypeFilter
+from aiogram.fsm.context import FSMContext
 from aiogram.methods import GetUpdates
-from aiogram.types import Audio, BotCommand, Message, User, VideoNote, Voice
+from aiogram.types import Audio, ErrorEvent, Message, VideoNote, Voice
 from groq import AsyncGroq, omit
-from pydantic import Field, SecretStr
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from sqlalchemy.exc import SQLAlchemyError
 
-
-class UserFormatter(logging.Formatter):
-    @staticmethod
-    def _format_arg(arg):
-        if isinstance(arg, User):
-            name = f"@{arg.username}" if arg.username else arg.full_name
-            return f"User({arg.id}, {name})"
-        return arg
-
-    def format(self, record: logging.LogRecord) -> str:
-        if record.args:
-            if isinstance(record.args, tuple):
-                record.args = tuple(self._format_arg(a) for a in record.args)
-            elif isinstance(record.args, dict):
-                record.args = {k: self._format_arg(v) for k, v in record.args.items()}
-        return super().format(record)
-
-
-class WhisperModel(StrEnum):
-    LARGE_V3 = "whisper-large-v3"
-    LARGE_V3_TURBO = "whisper-large-v3-turbo"
-
-
-class Settings(BaseSettings):
-    BOT_TOKEN: SecretStr
-    ALLOWED_USERS: list[int] = []
-    GROQ_API_KEY: SecretStr
-    LOG_LEVEL: str = Field(default="info", pattern=r"(?i)^(debug|info|warning|error|critical)$")
-    LANGUAGE: str = Field(default="ru", pattern=r"^(?:[a-z]{2,3}|auto)$")
-    MAX_CONCURRENT_REQUESTS: int = Field(default=1, gt=0)
-    WHISPER_MODEL: WhisperModel = WhisperModel.LARGE_V3_TURBO
-    model_config = SettingsConfigDict(
-        env_file=".env",
-        env_file_encoding="utf-8",
-        extra="ignore"
-    )
-
+from app.admin import configure_admin_commands, configure_commands
+from app.config import Settings
+from app.database import Database
+from app.dispatcher import create_dispatcher
+from app.log import configure_logging
 
 settings = Settings()
-
-if not settings.ALLOWED_USERS:
-    raise ValueError("Пустой allowed_users. Ограничь доступ!")
-
-
-handler = logging.StreamHandler(sys.stdout)
-handler.setFormatter(
-    UserFormatter(
-        fmt="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
-        datefmt="%Y-%m-%d %H:%M:%S",
-    )
-)
-logging.basicConfig(level=settings.LOG_LEVEL.upper(), handlers=[handler])
+configure_logging(settings.LOG_LEVEL)
 logger = logging.getLogger(__name__)
 
 
 bot = Bot(token=settings.BOT_TOKEN.get_secret_value())
-dp = Dispatcher()
+dp = create_dispatcher(settings.ADMIN_ID)
 semaphore = asyncio.Semaphore(settings.MAX_CONCURRENT_REQUESTS)
 groq = AsyncGroq(api_key=settings.GROQ_API_KEY.get_secret_value())
 
@@ -111,7 +67,7 @@ def _get_audio_suffix(media: Audio | Voice | VideoNote, file_path: str | None) -
 
 
 @asynccontextmanager
-async def _tmp_audio_file(suffix: str = ""):
+async def _tmp_audio_file(suffix: str = "") -> AsyncGenerator[str]:
     tmp = tempfile.NamedTemporaryFile(delete=False, suffix=suffix)
     tmp_path = tmp.name
     tmp.close()
@@ -135,26 +91,34 @@ async def _get_transcription(file_path: str) -> str:
 
 
 @dp.message(CommandStart())
-async def handle_start(message: Message):
+async def handle_start(message: Message, database: Database, state: FSMContext | None = None):
     user = message.from_user
-    is_allowed = user.id in settings.ALLOWED_USERS
-    logger.info("Команда /start от %s, доступ=%s", user, is_allowed)
+    if user is None:
+        return
 
+    logger.info("Команда /start от %s", user)
     text = f"👋 Привет!\n\nТвой Telegram ID: <code>{user.id}</code>"
-    if not is_allowed:
-        text += "\n\n⛔️ Нет доступа к боту."
-    else:
+    if await database.has_access(user.id, settings.ADMIN_ID):
+        await database.update_profile(user.id, user.username, user.full_name)
         text += "\n\nПерешли мне голосовое сообщение, «кружок» или аудиофайл — я переведу их в текст."
+    else:
+        text += "\n\n⛔️ Нет доступа к боту."
+
+    if user.id == settings.ADMIN_ID and message.chat.type == ChatType.PRIVATE:
+        if state is not None:
+            await state.clear()
+        await configure_admin_commands(bot, settings.ADMIN_ID)
 
     await message.answer(text, parse_mode=ParseMode.HTML)
 
 
 @dp.message(F.voice | F.video_note | F.audio)
-async def handle_audio(message: Message):
+async def handle_audio(message: Message, database: Database):
     user = message.from_user
-    if user.id not in settings.ALLOWED_USERS:
+    if user is None or not await database.has_access(user.id, settings.ADMIN_ID):
         logger.warning("Отказ в доступе для %s", user)
         return
+    await database.update_profile(user.id, user.username, user.full_name)
 
     media = message.voice or message.video_note or message.audio
     if media is None:
@@ -190,7 +154,7 @@ async def handle_audio(message: Message):
                 await status_msg.edit_text(text, parse_mode=None)
             else:
                 for i in range(0, len(text), 4096):
-                    await message.answer(text[i:i + 4096], parse_mode=None)
+                    await message.answer(text[i : i + 4096], parse_mode=None)
                 await status_msg.delete()
 
         except Exception as e:
@@ -198,18 +162,41 @@ async def handle_audio(message: Message):
             await status_msg.edit_text(f"⚠️ Ошибка: {e}", parse_mode=None)
 
 
+@dp.errors(ExceptionTypeFilter(SQLAlchemyError))
+async def handle_database_error(event: ErrorEvent):
+    logger.error("Ошибка при обращении к базе данных", exc_info=event.exception)
+    text = "⚠️ Не удалось обратиться к базе данных. Попробуйте ещё раз."
+    query = event.update.callback_query
+    message = query.message if query else event.update.message
+    user = query.from_user if query else message.from_user if message else None
+    if user is None or user.id != settings.ADMIN_ID or message is None or message.chat.type != ChatType.PRIVATE:
+        return True
+    if query:
+        await query.answer(text, show_alert=True)
+    elif isinstance(message, Message):
+        await message.answer(text)
+    return True
+
+
 async def main():
     logger.info(
-        "Settings: WHISPER_MODEL=%s, LANGUAGE=%s, MAX_CONCURRENT_REQUESTS=%s, ALLOWED_USERS=%s",
+        "WHISPER_MODEL=%s, LANGUAGE=%s, MAX_CONCURRENT_REQUESTS=%s, ADMIN_ID=%s",
         settings.WHISPER_MODEL.value,
         settings.LANGUAGE,
         settings.MAX_CONCURRENT_REQUESTS,
-        settings.ALLOWED_USERS,
+        settings.ADMIN_ID,
     )
-    logger.info("Запуск polling...")
-    await bot.delete_webhook(drop_pending_updates=True)
-    await bot.set_my_commands([BotCommand(command="start", description="Начать работу")])
-    await dp.start_polling(bot)
+    database = Database()
+    try:
+        await database.migrate()
+        logger.info("Запуск polling...")
+        await bot.delete_webhook(drop_pending_updates=True)
+        await configure_commands(bot, settings.ADMIN_ID)
+        await dp.start_polling(bot, database=database)
+    finally:
+        await database.close()
+        await groq.close()
+        await bot.session.close()
 
 
 if __name__ == "__main__":

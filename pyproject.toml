@@ -6,6 +6,32 @@ readme = "README.md"
 requires-python = ">=3.14"
 dependencies = [
     "aiogram>=3.33.0",
+    "aiosqlite>=0.20,<1",
+    "alembic>=1.14,<2",
     "groq>=1.7.0",
     "pydantic-settings>=2.16.3",
+    "sqlalchemy[asyncio]>=2.0.36,<3",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+
+[tool.ruff]
+target-version = "py314"
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "UP"]
+
+[tool.ruff.lint.isort]
+lines-between-types = 1
+known-first-party = ["app"]
+
+[dependency-groups]
+dev = [
+    "pytest>=9,<10",
+    "pytest-asyncio>=1,<2",
+    "ruff>=0.14,<1",
 ]

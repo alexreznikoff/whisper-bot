@@ -9,3 +9,11 @@ wheels/
 
 # Virtual environments
 .venv
+.pytest_cache/
+.ruff_cache/
+
+# Local SQLite databases
+*.db
+*.db-journal
+*.db-shm
+*.db-wal

@@ -1,7 +1,7 @@
 [project]
 name = "whisperbot"
 version = "0.1.0"
-description = "Telegram Voice-to-Text bot using Faster-Whisper"
+description = "Telegram Voice-to-Text bot using Groq API Whisper models"
 readme = "README.md"
 requires-python = ">=3.14"
 dependencies = [

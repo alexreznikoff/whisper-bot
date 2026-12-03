@@ -97,9 +97,10 @@ async def handle_start(message: Message, database: Database, state: FSMContext |
         return
 
     logger.info("Команда /start от %s", user)
+    await database.add_user(user.id, active=user.id == settings.ADMIN_ID)
+    await database.update_profile(user.id, user.username, user.full_name)
     text = f"👋 Привет!\n\nТвой Telegram ID: <code>{user.id}</code>"
     if await database.has_access(user.id, settings.ADMIN_ID):
-        await database.update_profile(user.id, user.username, user.full_name)
         text += "\n\nПерешли мне голосовое сообщение, «кружок» или аудиофайл — я переведу их в текст."
     else:
         text += "\n\n⛔️ Нет доступа к боту."

@@ -10,9 +10,10 @@ from unittest.mock import patch
 import pytest
 
 from aiogram.methods import EditMessageText, SendMessage, SetMyCommands
-from aiogram.types import Chat, Message, Update, User, Voice
+from aiogram.types import CallbackQuery, Chat, Message, Update, User, Voice
 from pydantic import ValidationError
 
+from app.admin import Action, UserAction
 from app.config import Settings
 from app.database import Database
 from app.dispatcher import create_dispatcher
@@ -79,8 +80,8 @@ class TestBot:
     @pytest.mark.parametrize("has_access", [False, True])
     async def test_non_admin_commands_and_text_are_silently_ignored(self, has_access):
         if has_access:
-            await self.db.add_user(222)
-        for text in ["/add", "/users", "/cancel", "444", "Привет"]:
+            await self.db.add_user(222, active=True)
+        for text in ["/add", "/users", "/requests", "/cancel", "444", "Привет"]:
             await self.send(text=text)
         assert self.session.calls == []
         assert await self.db.get_user(444) is None
@@ -88,7 +89,7 @@ class TestBot:
     @pytest.mark.parametrize("has_access", [False, True])
     async def test_start_shows_id_to_non_admin_without_management_commands(self, has_access):
         if has_access:
-            await self.db.add_user(222)
+            await self.db.add_user(222, active=True)
         await self.send(text="/start")
         assert len(self.session.calls) == 1
         assert "222" in self.session.calls[-1].text
@@ -107,6 +108,48 @@ class TestBot:
         assert menus[-1].scope.chat_id == 111
         assert "Перешли мне голосовое сообщение" in self.session.calls[-1].text
 
+    async def test_start_registers_profile_without_access_and_keeps_existing_response(self):
+        for _ in range(2):
+            await self.send(text="/start")
+            user = await self.db.get_user(222)
+            assert (user.username, user.full_name, user.active) == ("anna", "Анна", False)
+            assert self.session.calls[-1].text == (
+                "👋 Привет!\n\nТвой Telegram ID: <code>222</code>\n\n⛔️ Нет доступа к боту."
+            )
+        assert (await self.db.list_users(0, active=False)).total == 1
+        count = len(self.session.calls)
+        await self.send(voice=True)
+        assert len(self.session.calls) == count
+        await self.send(111, text="/requests")
+        await self.dp.feed_update(
+            main.bot,
+            Update(
+                update_id=100,
+                callback_query=CallbackQuery(
+                    id="activation",
+                    from_user=User(id=111, is_bot=False, first_name="Admin"),
+                    chat_instance="fixture",
+                    message=Message(
+                        message_id=100, date=datetime.now(UTC), chat=Chat(id=111, type="private"), text="Заявка"
+                    ),
+                    data=UserAction(action=Action.ACTIVATE, user_id=222).pack(),
+                ),
+            ),
+            database=self.db,
+        )
+        await self.send(text="/start")
+        assert "Перешли мне голосовое сообщение" in self.session.calls[-1].text
+        assert await self.db.has_access(222, 111)
+
+        async def transcription(path):
+            return "Готовая расшифровка"
+
+        with patch.object(main, "_get_transcription", transcription):
+            await self.send(voice=True)
+        assert any(
+            isinstance(call, EditMessageText) and call.text == "Готовая расшифровка" for call in self.session.calls
+        )
+
     async def test_denied_and_anonymous_audio_are_not_queued(self):
         await self.send(voice=True)
         await self.send(voice=True, anonymous=True)
@@ -114,7 +157,7 @@ class TestBot:
         assert self.session.calls == []
 
     async def test_revoking_queued_user_does_not_cancel_accepted_audio(self):
-        await self.db.add_user(222)
+        await self.db.add_user(222, active=True)
         main.semaphore = asyncio.Semaphore(0)
 
         async def transcription(path):
@@ -145,7 +188,7 @@ class TestBot:
 
     @pytest.mark.parametrize("user_id", [111, 222])
     async def test_audio_from_same_user_runs_in_parallel_without_blocking_admin(self, user_id):
-        await self.db.add_user(user_id)
+        await self.db.add_user(user_id, active=True)
         main.semaphore = asyncio.Semaphore(2)
         started = asyncio.Queue()
         release = asyncio.Event()
@@ -175,7 +218,7 @@ class TestBot:
 
     @pytest.mark.parametrize("user_id", [111, 222])
     async def test_allowed_audio_still_refreshes_profile(self, user_id):
-        await self.db.add_user(user_id)
+        await self.db.add_user(user_id, active=True)
 
         async def transcription(path):
             return "Готовая расшифровка"

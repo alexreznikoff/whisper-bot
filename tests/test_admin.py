@@ -109,8 +109,7 @@ class TestAdmin:
         await self.send("/users")
         row = self.last_message().reply_markup.inline_keyboard[0][0]
         assert UserAction.unpack(row.callback_data).user_id == 111
-        assert "Admin" in row.text
-        assert row.text.startswith("👑 ")
+        assert row.text == "👑 Admin · 111"
         await self.click(Action.VIEW, user_id=111)
         assert self.last_message().text.startswith("👑 ")
         assert "Администратор" not in self.last_message().text
@@ -123,7 +122,7 @@ class TestAdmin:
         assert await self.db.has_access(111, 111)
 
     async def test_users_refreshes_existing_admin_profile(self):
-        await self.db.add_user(111)
+        await self.db.add_user(111, active=True)
         await self.db.update_profile(111, "old_username", "Old name")
         await self.send("/users")
         admin = await self.db.get_user(111)
@@ -134,15 +133,14 @@ class TestAdmin:
         assert "old_username" not in row.text
 
     async def test_callback_refreshes_admin_profile_from_sender(self):
-        await self.db.add_user(111)
+        await self.db.add_user(111, active=True)
         await self.click(Action.LIST)
         admin = await self.db.get_user(111)
         assert admin.full_name == "Sender"
-        row = self.last_message().reply_markup.inline_keyboard[0][0]
-        assert "Sender" in row.text
+        assert "Sender" in self.last_message().reply_markup.inline_keyboard[0][0].text
 
     async def test_cancel_and_users_end_id_input(self):
-        for cancel in ["button", "/cancel", "/users"]:
+        for cancel in ["button", "/cancel", "/users", "/requests"]:
             await self.send("/add")
             if cancel == "button":
                 await self.click(Action.CANCEL)
@@ -152,12 +150,14 @@ class TestAdmin:
             assert await self.db.get_user(222) is None
 
     async def test_non_admin_and_group_cannot_manage_users(self):
-        await self.db.add_user(222)
+        await self.db.add_user(222, active=True)
+        await self.db.add_user(555)
         for sender, chat_type in [(222, "private"), (333, "private"), (111, "group")]:
             self.session.calls.clear()
             await self.send("/add", user_id=sender, chat_type=chat_type)
             await self.send("444", user_id=sender, chat_type=chat_type)
             await self.send("/users", user_id=sender, chat_type=chat_type)
+            await self.send("/requests", user_id=sender, chat_type=chat_type)
             await self.send("/cancel", user_id=sender, chat_type=chat_type)
             await self.send("Обычный текст", user_id=sender, chat_type=chat_type)
             assert await self.db.get_user(444) is None
@@ -166,13 +166,16 @@ class TestAdmin:
                 await self.click(action, user_id=222, sender=sender, chat_type=chat_type)
                 assert self.session.calls == []
             assert await self.db.get_user(222) is not None
+            await self.click(Action.ACTIVATE, user_id=555, sender=sender, chat_type=chat_type)
+            assert not await self.db.has_access(555, 111)
+            assert self.session.calls == []
 
     async def test_users_list_card_and_revoke(self):
-        await self.db.add_user(222)
+        await self.db.add_user(222, active=True)
         await self.db.update_profile(222, "anna", "Анна <admin>")
         await self.send("/users")
         row = self.last_message().reply_markup.inline_keyboard[0][0]
-        assert "Анна" in row.text
+        assert row.text == "@anna · 222"
         assert UserAction.unpack(row.callback_data).user_id == 222
         await self.click(Action.VIEW, user_id=222)
         assert "Анна &lt;admin&gt;" in self.last_message().text
@@ -187,6 +190,63 @@ class TestAdmin:
         await self.click(Action.REVOKE, user_id=111)
         assert await self.db.has_access(111, 111)
 
+    async def test_requests_card_and_activation_move_user_to_active_list(self):
+        await self.db.add_user(222)
+        await self.db.update_profile(222, "anna", "Анна <admin>")
+        await self.send("/users")
+        assert "Пользователи с доступом: 0" in self.last_message().text
+        await self.send("/requests")
+        assert "Ожидают одобрения: 1" in self.last_message().text
+        row = self.last_message().reply_markup.inline_keyboard[0][0]
+        assert row.text == "@anna · 222"
+        assert UserAction.unpack(row.callback_data).action == Action.REQUEST
+        await self.click(Action.REQUEST, user_id=222)
+        assert "Анна &lt;admin&gt;" in self.last_message().text
+        rows = self.last_message().reply_markup.inline_keyboard
+        assert rows[1][0].text == "Активировать"
+        assert UserAction.unpack(rows[1][0].callback_data).action == Action.ACTIVATE
+        assert UserAction.unpack(rows[2][0].callback_data).action == Action.REQUESTS
+        assert not await self.db.has_access(222, 111)
+        await self.click(Action.ACTIVATE, user_id=222)
+        assert await self.db.has_access(222, 111)
+        assert "Новых заявок нет" in self.last_message().text
+        await self.send("/users")
+        assert "Пользователи с доступом: 1" in self.last_message().text
+        assert self.last_message().reply_markup.inline_keyboard[0][0].text == "@anna · 222"
+
+    async def test_requests_navigation_and_activation_on_last_page(self):
+        for user_id in range(200, 209):
+            await self.db.add_user(user_id)
+        await self.db.add_user(999, active=True)
+        await self.send("/requests")
+        next_page = UserAction.unpack(self.last_message().reply_markup.inline_keyboard[-1][-1].callback_data)
+        assert (next_page.action, next_page.page) == (Action.REQUESTS, 1)
+        await self.click(Action.REQUESTS, page=1)
+        assert self.last_message().reply_markup.inline_keyboard[0][0].text == "208"
+        assert UserAction.unpack(self.last_message().reply_markup.inline_keyboard[0][0].callback_data).user_id == 208
+        await self.click(Action.ACTIVATE, user_id=208, page=1)
+        assert "Ожидают одобрения: 8" in self.last_message().text
+        assert len(self.last_message().reply_markup.inline_keyboard) == 8
+
+    async def test_add_approves_existing_request(self):
+        await self.db.add_user(222)
+        await self.db.update_profile(222, "anna", "Анна")
+        await self.send("/add")
+        await self.send("222")
+        assert await self.db.has_access(222, 111)
+        assert (await self.db.get_user(222)).full_name == "Анна"
+        assert "добавлен" in self.last_message().text
+
+    async def test_stale_requests_do_not_create_users_or_change_active_access(self):
+        await self.db.add_user(222, active=True)
+        for user_id in [222, 333]:
+            await self.click(Action.REQUEST, user_id=user_id)
+            assert "Новых заявок нет" in self.last_message().text
+            await self.click(Action.ACTIVATE, user_id=user_id)
+            assert "Новых заявок нет" in self.last_message().text
+        assert await self.db.has_access(222, 111)
+        assert await self.db.get_user(333) is None
+
     @pytest.mark.parametrize(
         ("username", "expected_url", "expected_label"),
         [
@@ -195,7 +255,7 @@ class TestAdmin:
         ],
     )
     async def test_chat_link_is_in_user_card_only(self, username, expected_url, expected_label):
-        await self.db.add_user(222)
+        await self.db.add_user(222, active=True)
         await self.db.update_profile(222, username, "Анна")
         await self.send("/users")
         assert all(button.url is None for row in self.last_message().reply_markup.inline_keyboard for button in row)
@@ -208,7 +268,7 @@ class TestAdmin:
         assert UserAction.unpack(rows[2][0].callback_data).action == Action.LIST
 
     async def test_rejected_id_link_does_not_prevent_access_management(self, monkeypatch):
-        await self.db.add_user(222)
+        await self.db.add_user(222, active=True)
         make_request = self.session.make_request
 
         async def reject_id_link(bot, method, timeout=None):
@@ -228,19 +288,52 @@ class TestAdmin:
 
     async def test_page_navigation_and_revoke_last_user_on_page(self):
         for user_id in range(200, 209):
-            await self.db.add_user(user_id)
+            await self.db.add_user(user_id, active=True)
         await self.send("/users")
         markup = self.last_message().reply_markup
         assert len(markup.inline_keyboard) == 9
         assert UserAction.unpack(markup.inline_keyboard[-1][-1].callback_data).page == 1
         await self.click(Action.LIST, page=1)
         assert self.last_message().reply_markup.inline_keyboard[0][0].text == "208"
+        assert UserAction.unpack(self.last_message().reply_markup.inline_keyboard[0][0].callback_data).user_id == 208
         await self.click(Action.REVOKE, user_id=208, page=1)
         assert "8" in self.last_message().text
         assert len(self.last_message().reply_markup.inline_keyboard) == 8
 
+    @pytest.mark.parametrize(
+        ("command", "active", "action"),
+        [
+            ("/users", True, Action.VIEW),
+            ("/requests", False, Action.REQUEST),
+        ],
+    )
+    async def test_list_buttons_show_username_or_name_and_always_id(self, command, active, action):
+        await self.db.add_user(472186134, active=active)
+        full_name = "Алексей Резников с длинным именем <тест> & проверка"
+        await self.db.update_profile(472186134, "reznikoff", full_name)
+        await self.db.add_user(34512312312, active=active)
+        await self.db.update_profile(34512312312, None, "Анна Иванова")
+        await self.db.add_user(98098098098, active=active)
+        await self.send(command)
+        message = self.last_message()
+        expected = ["@reznikoff · 472186134", "Анна Иванова · 34512312312", "98098098098"]
+        assert message.text == ("Пользователи с доступом: 3" if active else "Ожидают одобрения: 3")
+        assert message.parse_mode is None
+        rows = message.reply_markup.inline_keyboard
+        assert all(len(row) == 1 for row in rows)
+        buttons = [row[0] for row in rows]
+        assert [button.text for button in buttons] == expected
+        for button, user_id in zip(buttons, [472186134, 34512312312, 98098098098], strict=True):
+            data = UserAction.unpack(button.callback_data)
+            assert (data.action, data.user_id, data.page) == (action, user_id, 0)
+        await self.click(action, user_id=472186134)
+        await self.click(Action.LIST if active else Action.REQUESTS)
+        message = self.last_message()
+        assert [row[0].text for row in message.reply_markup.inline_keyboard] == expected
+        assert message.parse_mode is None
+
     async def test_revoke_notification_is_the_same_when_access_is_already_revoked(self):
-        await self.db.add_user(222)
+        await self.db.add_user(222, active=True)
         for _ in range(2):
             self.session.calls.clear()
             await self.click(Action.REVOKE, user_id=222)
@@ -251,7 +344,7 @@ class TestAdmin:
 
     @pytest.mark.parametrize("payload", ["users:revoke:222:0", "users:unknown:222:0"])
     async def test_callback_payload_validation(self, payload):
-        await self.db.add_user(222)
+        await self.db.add_user(222, active=True)
         query = CallbackQuery(
             id="payload",
             from_user=User(id=111, is_bot=False, first_name="Admin"),
@@ -273,7 +366,7 @@ class TestAdmin:
         assert commands[0].scope is None
         assert [c.command for c in commands[0].commands] == ["start"]
         assert commands[1].scope.chat_id == 111
-        assert [c.command for c in commands[1].commands] == ["start", "add", "users"]
+        assert [c.command for c in commands[1].commands] == ["start", "add", "users", "requests"]
 
     async def test_menu_setup_allows_admin_who_has_not_started_bot_yet(self, caplog):
 
@@ -292,7 +385,7 @@ class TestAdmin:
             await bot.session.close()
 
     async def test_inline_callback_without_chat_is_rejected(self):
-        await self.db.add_user(222)
+        await self.db.add_user(222, active=True)
         query = CallbackQuery(
             id="inline",
             from_user=User(id=111, is_bot=False, first_name="Admin"),

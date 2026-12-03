@@ -39,6 +39,7 @@ async def configure_admin_commands(bot: Bot, admin_id: int) -> None:
                 BotCommand(command="start", description="Начать работу"),
                 BotCommand(command="add", description="Добавить пользователя"),
                 BotCommand(command="users", description="Пользователи"),
+                BotCommand(command="requests", description="Заявки на доступ"),
             ],
             scope=BotCommandScopeChat(chat_id=admin_id),
         )
@@ -58,6 +59,9 @@ class Action(StrEnum):
     LIST = "list"
     VIEW = "view"
     REVOKE = "revoke"
+    REQUESTS = "requests"
+    REQUEST = "request"
+    ACTIVATE = "activate"
 
 
 class UserAction(CallbackData, prefix="users"):
@@ -73,31 +77,35 @@ def button(text: str, action: Action, *, user_id: int = 0, page: int = 0) -> Inl
     )
 
 
-async def show_users(message: Message, database: Database, admin_id: int, page: int = 0, *, edit=False):
-    result = await database.list_users(page)
+async def show_users(message: Message, database: Database, admin_id: int, page: int = 0, *, active=True, edit=False):
+    result = await database.list_users(page, active=active)
+    list_action = Action.LIST if active else Action.REQUESTS
+    view_action = Action.VIEW if active else Action.REQUEST
     rows = []
     for user in result.users:
         name = " ".join((user.full_name or "").split())
-        identity = f"@{user.username}" if user.username else str(user.telegram_id)
-        label = f"{name[:45]} · {identity}" if name else identity
+        identity = f"@{user.username}" if user.username else name
+        label = f"{identity} · {user.telegram_id}" if identity else str(user.telegram_id)
         if user.telegram_id == admin_id:
             label = f"👑 {label}"
-        rows.append([button(label, Action.VIEW, user_id=user.telegram_id, page=result.page)])
+        rows.append([button(label, view_action, user_id=user.telegram_id, page=result.page)])
     if result.pages > 1:
         navigation = []
         if result.page:
-            navigation.append(button("◀ Назад", Action.LIST, page=result.page - 1))
+            navigation.append(button("◀ Назад", list_action, page=result.page - 1))
         navigation.append(button(f"{result.page + 1} / {result.pages}", Action.NOOP))
         if result.page + 1 < result.pages:
-            navigation.append(button("Далее ▶", Action.LIST, page=result.page + 1))
+            navigation.append(button("Далее ▶", list_action, page=result.page + 1))
         rows.append(navigation)
 
-    text = f"Пользователи с доступом: {result.total}"
+    text = f"Пользователи с доступом: {result.total}" if active else f"Ожидают одобрения: {result.total}"
     if not result.total:
-        text += "\n\nСписок пуст. Выберите /add в меню, чтобы добавить пользователя."
+        text += (
+            "\n\nСписок пуст. Выберите /add в меню, чтобы добавить пользователя." if active else "\n\nНовых заявок нет."
+        )
     markup = InlineKeyboardMarkup(inline_keyboard=rows) if rows else None
     if edit:
-        await edit_message(message, text, reply_markup=markup)
+        await edit_message(message, text, reply_markup=markup, parse_mode=None)
     else:
         await message.answer(text, reply_markup=markup, parse_mode=None)
 
@@ -130,7 +138,9 @@ async def _list_users(
 ) -> None:
     await state.clear()
     await query.answer()
-    await show_users(message, database, admin_id, callback_data.page, edit=True)
+    await show_users(
+        message, database, admin_id, callback_data.page, active=callback_data.action == Action.LIST, edit=True
+    )
 
 
 async def _validate_user_id(query: CallbackQuery, user_id: int) -> bool:
@@ -175,9 +185,10 @@ async def _view_user(
         return
     await state.clear()
     user = await database.get_user(user_id)
-    if user is None:
-        await query.answer("У пользователя уже нет доступа.")
-        await show_users(message, database, admin_id, callback_data.page, edit=True)
+    active = callback_data.action == Action.VIEW
+    if user is None or user.active != active:
+        await query.answer("У пользователя уже нет доступа." if active else "Заявка уже обработана.")
+        await show_users(message, database, admin_id, callback_data.page, active=active, edit=True)
         return
 
     name = escape(user.full_name or "Пользователь")
@@ -193,8 +204,17 @@ async def _view_user(
         link = InlineKeyboardButton(text="Открыть профиль", url=f"tg://user?id={user.telegram_id}")
     rows = [[link]]
     if user_id != admin_id:
-        rows.append([button("Отозвать доступ", Action.REVOKE, user_id=user_id, page=callback_data.page)])
-    rows.append([button("Назад к списку", Action.LIST, page=callback_data.page)])
+        rows.append(
+            [
+                button(
+                    "Отозвать доступ" if active else "Активировать",
+                    Action.REVOKE if active else Action.ACTIVATE,
+                    user_id=user_id,
+                    page=callback_data.page,
+                )
+            ]
+        )
+    rows.append([button("Назад к списку", Action.LIST if active else Action.REQUESTS, page=callback_data.page)])
     markup = InlineKeyboardMarkup(inline_keyboard=rows)
     await query.answer()
     text = "\n".join(lines)
@@ -206,6 +226,24 @@ async def _view_user(
         # ID links can be rejected when Telegram cannot resolve the user or disallows the mention.
         markup = InlineKeyboardMarkup(inline_keyboard=rows[1:])
         await edit_message(message, text, reply_markup=markup, parse_mode=ParseMode.HTML)
+
+
+async def _activate_user(
+    query: CallbackQuery,
+    message: Message,
+    state: FSMContext,
+    callback_data: UserAction,
+    database: Database,
+    admin_id: int,
+) -> None:
+    if not await _validate_user_id(query, callback_data.user_id):
+        return
+    await state.clear()
+    activated = await database.activate_user(callback_data.user_id)
+    if activated:
+        logger.info("Доступ пользователя %s одобрен", callback_data.user_id)
+    await query.answer("Доступ разрешён" if activated else "Заявка уже обработана")
+    await show_users(message, database, admin_id, callback_data.page, active=False, edit=True)
 
 
 def create_admin_router(admin_id: int) -> Router:
@@ -228,6 +266,14 @@ def create_admin_router(admin_id: int) -> Router:
             await database.update_profile(user.id, user.username, user.full_name)
         await show_users(message, database, admin_id)
 
+    @router.message(Command("requests"))
+    async def requests(message: Message, state: FSMContext, database: Database):
+        await state.clear()
+        user = message.from_user
+        if user is not None:
+            await database.update_profile(user.id, user.username, user.full_name)
+        await show_users(message, database, admin_id, active=False)
+
     @router.message(Command("cancel"))
     async def cancel(message: Message, state: FSMContext):
         await state.clear()
@@ -243,7 +289,7 @@ def create_admin_router(admin_id: int) -> Router:
         if not 0 < user_id <= MAX_USER_ID:
             await message.answer(INVALID_TELEGRAM_ID_MESSAGE)
             return
-        added = await database.add_user(user_id)
+        added = await database.add_user(user_id, active=True)
         user = message.from_user
         if user is not None and user_id == user.id:
             await database.update_profile(user.id, user.username, user.full_name)
@@ -268,7 +314,14 @@ def create_admin_router(admin_id: int) -> Router:
             await query.answer("Сообщение устарело. Открой /users заново.", show_alert=True)
             return
 
-        if callback_data.action in {Action.LIST, Action.VIEW, Action.REVOKE}:
+        if callback_data.action in {
+            Action.LIST,
+            Action.VIEW,
+            Action.REVOKE,
+            Action.REQUESTS,
+            Action.REQUEST,
+            Action.ACTIVATE,
+        }:
             user = query.from_user
             await database.update_profile(user.id, user.username, user.full_name)
 
@@ -277,11 +330,13 @@ def create_admin_router(admin_id: int) -> Router:
                 await _cancel(query, message, state)
             case Action.NOOP:
                 await _noop(query)
-            case Action.LIST:
+            case Action.LIST | Action.REQUESTS:
                 await _list_users(query, message, state, callback_data, database, admin_id)
-            case Action.VIEW:
+            case Action.VIEW | Action.REQUEST:
                 await _view_user(query, message, state, callback_data, database, admin_id)
             case Action.REVOKE:
                 await _revoke_user(query, message, state, callback_data, database, admin_id)
+            case Action.ACTIVATE:
+                await _activate_user(query, message, state, callback_data, database, admin_id)
 
     return router

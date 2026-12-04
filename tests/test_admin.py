@@ -64,6 +64,26 @@ class TestAdmin:
             self.bot, Update(update_id=self.update_id, callback_query=query), database=self.db
         )
 
+    async def click_stats(self, payload="stats:users:1:0", *, sender=111, chat_type="private", inline=False):
+        self.update_id += 1
+        message = Message(
+            message_id=100,
+            date=datetime.now(UTC),
+            text="Статистика",
+            chat=Chat(id=111 if chat_type == "private" else -100, type=chat_type),
+        )
+        query = CallbackQuery(
+            id=str(self.update_id),
+            from_user=User(id=sender, is_bot=False, first_name="Admin"),
+            chat_instance="fixture",
+            message=None if inline else message,
+            inline_message_id="inline" if inline else None,
+            data=payload,
+        )
+        return await self.dp.feed_update(
+            self.bot, Update(update_id=self.update_id, callback_query=query), database=self.db
+        )
+
     def last_message(self):
         return next(call for call in reversed(self.session.calls) if isinstance(call, (SendMessage, EditMessageText)))
 
@@ -140,7 +160,7 @@ class TestAdmin:
         assert "Sender" in self.last_message().reply_markup.inline_keyboard[0][0].text
 
     async def test_cancel_and_users_end_id_input(self):
-        for cancel in ["button", "/cancel", "/users", "/requests"]:
+        for cancel in ["button", "/cancel", "/users", "/requests", "/stats"]:
             await self.send("/add")
             if cancel == "button":
                 await self.click(Action.CANCEL)
@@ -158,6 +178,7 @@ class TestAdmin:
             await self.send("444", user_id=sender, chat_type=chat_type)
             await self.send("/users", user_id=sender, chat_type=chat_type)
             await self.send("/requests", user_id=sender, chat_type=chat_type)
+            await self.send("/stats", user_id=sender, chat_type=chat_type)
             await self.send("/cancel", user_id=sender, chat_type=chat_type)
             await self.send("Обычный текст", user_id=sender, chat_type=chat_type)
             assert await self.db.get_user(444) is None
@@ -215,18 +236,18 @@ class TestAdmin:
         assert self.last_message().reply_markup.inline_keyboard[0][0].text == "@anna · 222"
 
     async def test_requests_navigation_and_activation_on_last_page(self):
-        for user_id in range(200, 209):
+        for user_id in range(200, 206):
             await self.db.add_user(user_id)
         await self.db.add_user(999, active=True)
         await self.send("/requests")
         next_page = UserAction.unpack(self.last_message().reply_markup.inline_keyboard[-1][-1].callback_data)
         assert (next_page.action, next_page.page) == (Action.REQUESTS, 1)
         await self.click(Action.REQUESTS, page=1)
-        assert self.last_message().reply_markup.inline_keyboard[0][0].text == "208"
-        assert UserAction.unpack(self.last_message().reply_markup.inline_keyboard[0][0].callback_data).user_id == 208
-        await self.click(Action.ACTIVATE, user_id=208, page=1)
-        assert "Ожидают одобрения: 8" in self.last_message().text
-        assert len(self.last_message().reply_markup.inline_keyboard) == 8
+        assert self.last_message().reply_markup.inline_keyboard[0][0].text == "205"
+        assert UserAction.unpack(self.last_message().reply_markup.inline_keyboard[0][0].callback_data).user_id == 205
+        await self.click(Action.ACTIVATE, user_id=205, page=1)
+        assert "Ожидают одобрения: 5" in self.last_message().text
+        assert len(self.last_message().reply_markup.inline_keyboard) == 5
 
     async def test_add_approves_existing_request(self):
         await self.db.add_user(222)
@@ -287,18 +308,18 @@ class TestAdmin:
         assert await self.db.get_user(222) is None
 
     async def test_page_navigation_and_revoke_last_user_on_page(self):
-        for user_id in range(200, 209):
+        for user_id in range(200, 206):
             await self.db.add_user(user_id, active=True)
         await self.send("/users")
         markup = self.last_message().reply_markup
-        assert len(markup.inline_keyboard) == 9
+        assert len(markup.inline_keyboard) == 6
         assert UserAction.unpack(markup.inline_keyboard[-1][-1].callback_data).page == 1
         await self.click(Action.LIST, page=1)
-        assert self.last_message().reply_markup.inline_keyboard[0][0].text == "208"
-        assert UserAction.unpack(self.last_message().reply_markup.inline_keyboard[0][0].callback_data).user_id == 208
-        await self.click(Action.REVOKE, user_id=208, page=1)
-        assert "8" in self.last_message().text
-        assert len(self.last_message().reply_markup.inline_keyboard) == 8
+        assert self.last_message().reply_markup.inline_keyboard[0][0].text == "205"
+        assert UserAction.unpack(self.last_message().reply_markup.inline_keyboard[0][0].callback_data).user_id == 205
+        await self.click(Action.REVOKE, user_id=205, page=1)
+        assert "Пользователи с доступом: 5" in self.last_message().text
+        assert len(self.last_message().reply_markup.inline_keyboard) == 5
 
     @pytest.mark.parametrize(
         ("command", "active", "action"),
@@ -366,7 +387,87 @@ class TestAdmin:
         assert commands[0].scope is None
         assert [c.command for c in commands[0].commands] == ["start"]
         assert commands[1].scope.chat_id == 111
-        assert [c.command for c in commands[1].commands] == ["start", "add", "users", "requests"]
+        assert [c.command for c in commands[1].commands] == ["start", "add", "users", "requests", "stats"]
+
+    async def test_stats_summary_refresh_and_user_card_share_compact_format(self):
+        await self.db.add_user(222, active=True)
+        await self.db.record_transcription(222, 222, 1, created_at=datetime(2000, 1, 1, tzinfo=UTC), success=True)
+        await self.db.record_transcription(222, 222, 2, created_at=datetime.now(UTC), success=False)
+        await self.send("/stats")
+        summary = self.last_message()
+        assert "Статистика бота" in summary.text
+        assert "За всё время</b>\nВсего: 2 · ✅ 1 · ❌ 1" in summary.text
+        assert "Всего: 1 · ✅ 0 · ❌ 1" in summary.text
+        buttons = [b for row in summary.reply_markup.inline_keyboard for b in row]
+        assert [b.text for b in buttons] == ["По пользователям", "Обновить"]
+        refresh = buttons[1].callback_data
+        await self.db.record_transcription(222, 222, 3, created_at=datetime.now(UTC), success=True)
+        await self.click_stats(refresh)
+        assert isinstance(self.last_message(), EditMessageText)
+        assert "Всего: 3 · ✅ 2 · ❌ 1" in self.last_message().text
+        await self.click(Action.VIEW, user_id=222)
+        assert "Всего: 3 · ✅ 2 · ❌ 1" in self.last_message().text
+        assert "Всего: 2 · ✅ 1 · ❌ 1" in self.last_message().text
+
+    async def test_user_stats_pages_have_five_people_and_no_user_buttons(self):
+        now = datetime.now(UTC)
+        for user_id in range(200, 211):
+            await self.db.add_user(user_id, active=True)
+            await self.db.update_profile(user_id, f"user{user_id}", f"User {user_id}")
+            await self.db.record_transcription(user_id, user_id, 1, created_at=now, success=True)
+        await self.db.remove_user(200)
+        await self.click_stats()
+        first = self.last_message()
+        assert "Пользователи 1–5 из 11" in first.text
+        assert "<b>200</b>" in first.text
+        assert "@user204" in first.text
+        assert "@user205" not in first.text
+        assert first.text.count("Всего: 1 · ✅ 1 · ❌ 0") == 5
+        rows = first.reply_markup.inline_keyboard
+        assert len(rows) == 3
+        assert [b.text for b in rows[1]] == ["1 / 3", "Далее ▶"]
+        assert all(b.callback_data.startswith("stats:") for row in rows for b in row)
+        assert all(b.url is None and not b.text.startswith("@") for row in rows for b in row)
+        await self.click_stats(rows[1][-1].callback_data)
+        second = self.last_message()
+        assert "Пользователи 6–10 из 11" in second.text
+        assert second.text.count("Всего: 1 · ✅ 1 · ❌ 0") == 5
+        await self.click_stats(second.reply_markup.inline_keyboard[1][-1].callback_data)
+        last = self.last_message()
+        assert "Пользователи 11–11 из 11" in last.text
+        assert last.text.count("Всего: 1 · ✅ 1 · ❌ 0") == 1
+        await self.click_stats(last.reply_markup.inline_keyboard[0][1].callback_data)
+        all_time = self.last_message()
+        assert "За всё время" in all_time.text
+        assert "Пользователи 1–5 из 11" in all_time.text
+        await self.click_stats(all_time.reply_markup.inline_keyboard[-1][0].callback_data)
+        assert "Статистика бота" in self.last_message().text
+
+    async def test_stats_empty_period_and_noop(self):
+        await self.click_stats("stats:users:1:99")
+        message = self.last_message()
+        assert "За этот период обработок нет." in message.text
+        assert len(message.reply_markup.inline_keyboard) == 2
+        assert "В обработке" not in message.text
+        self.session.calls.clear()
+        await self.click_stats("stats:noop:1:0")
+        assert len(self.session.calls) == 1
+        assert isinstance(self.session.calls[0], AnswerCallbackQuery)
+
+    @pytest.mark.parametrize(
+        "sender,chat_type,inline", [(222, "private", False), (111, "group", False), (111, "private", True)]
+    )
+    async def test_stats_callbacks_require_admin_private_chat(self, sender, chat_type, inline):
+        await self.click_stats(sender=sender, chat_type=chat_type, inline=inline)
+        assert self.session.calls == []
+
+    async def test_stats_escapes_user_names(self):
+        await self.db.add_user(222, active=True)
+        await self.db.update_profile(222, None, "Анна <admin> & тест")
+        await self.db.record_transcription(222, 222, 1, created_at=datetime.now(UTC), success=True)
+        await self.click_stats()
+        assert "Анна &lt;admin&gt; &amp; тест" in self.last_message().text
+        assert self.last_message().parse_mode == "HTML"
 
     async def test_menu_setup_allows_admin_who_has_not_started_bot_yet(self, caplog):
 

@@ -6,6 +6,7 @@ import tempfile
 
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from pathlib import Path
 
 from aiogram import Bot, F
@@ -87,7 +88,26 @@ async def _get_transcription(file_path: str) -> str:
             response_format="text",
         )
 
-    return transcription.strip() or "❌ Не удалось распознать речь."
+    return transcription.strip()
+
+
+class AudioDownloadError(Exception):
+    pass
+
+
+async def _transcribe_media(media: Audio | Voice | VideoNote) -> str:
+    try:
+        file_info = await bot.get_file(media.file_id)
+    except Exception as error:
+        raise AudioDownloadError from error
+
+    suffix = _get_audio_suffix(media, file_info.file_path)
+    async with _tmp_audio_file(suffix=suffix) as file_path:
+        try:
+            await bot.download_file(file_info.file_path, file_path)
+        except Exception as error:
+            raise AudioDownloadError from error
+        return await _get_transcription(file_path)
 
 
 @dp.message(CommandStart())
@@ -127,30 +147,30 @@ async def handle_audio(message: Message, database: Database):
         return
 
     logger.info("Получено аудио от %s, длительность=%s сек", user, getattr(media, "duration", "unknown"))
+    accepted_at = datetime.now(UTC)
 
     status_msg = await message.reply("⏳ В очереди на расшифровку...")
 
     async with semaphore:
         await status_msg.edit_text("🎙 Расшифровываю...")
         try:
-            file_info = await bot.get_file(media.file_id)
-        except Exception:
-            logger.exception("Не удалось получить файл от %s", user)
-            await status_msg.edit_text("⚠️ Не удалось скачать файл.", parse_mode=None)
-            return
+            text = await _transcribe_media(media)
+        except Exception as error:
+            logger.exception("Ошибка при обработке аудио от %s", user)
+            success = False
+            text = "⚠️ Не удалось скачать файл." if isinstance(error, AudioDownloadError) else f"⚠️ Ошибка: {error}"
+        else:
+            success = bool(text)
+            text = text or "❌ Не удалось распознать речь."
 
         try:
-            suffix = _get_audio_suffix(media, file_info.file_path)
-            async with _tmp_audio_file(suffix=suffix) as file_path:
-                try:
-                    await bot.download_file(file_info.file_path, file_path)
-                except Exception:
-                    logger.exception("Не удалось скачать файл от %s", user)
-                    await status_msg.edit_text("⚠️ Не удалось скачать файл.", parse_mode=None)
-                    return
+            await database.record_transcription(
+                user.id, message.chat.id, message.message_id, created_at=accepted_at, success=success
+            )
+        except SQLAlchemyError:
+            logger.exception("Не удалось сохранить статистику обработки аудио от %s", user)
 
-                text = await _get_transcription(file_path)
-
+        try:
             if len(text) <= 4096:
                 await status_msg.edit_text(text, parse_mode=None)
             else:
@@ -159,7 +179,7 @@ async def handle_audio(message: Message, database: Database):
                 await status_msg.delete()
 
         except Exception as e:
-            logger.exception("Ошибка при обработке аудио от %s", user)
+            logger.exception("Ошибка при отправке расшифровки пользователю %s", user)
             await status_msg.edit_text(f"⚠️ Ошибка: {e}", parse_mode=None)
 
 
@@ -181,13 +201,14 @@ async def handle_database_error(event: ErrorEvent):
 
 async def main():
     logger.info(
-        "WHISPER_MODEL=%s, LANGUAGE=%s, MAX_CONCURRENT_REQUESTS=%s, ADMIN_ID=%s",
+        "WHISPER_MODEL=%s, LANGUAGE=%s, MAX_CONCURRENT_REQUESTS=%s, TIMEZONE=%s, ADMIN_ID=%s",
         settings.WHISPER_MODEL.value,
         settings.LANGUAGE,
         settings.MAX_CONCURRENT_REQUESTS,
+        settings.TIMEZONE,
         settings.ADMIN_ID,
     )
-    database = Database()
+    database = Database(timezone=settings.TIMEZONE)
     try:
         await database.migrate()
         logger.info("Запуск polling...")

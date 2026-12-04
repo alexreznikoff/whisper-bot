@@ -34,6 +34,7 @@ Telegram-бот для распознавания речи через Groq API.
    | `GROQ_API_KEY` | API-ключ Groq | Да | — |
    | `ADMIN_ID` | Telegram ID администратора бота | Да | — |
    | `LANGUAGE` | Код языка записи, например `ru`, `en`, `de`, или `auto` для автоопределения | Нет | `ru` |
+   | `TIMEZONE` | Таймзона в формате IANA, например `Europe/Moscow`, `UTC`, `Asia/Yekaterinburg` | Нет | `Europe/Moscow` |
    | `MAX_CONCURRENT_REQUESTS` | Число одновременно обрабатываемых ботом записей | Нет | `1` |
    | `WHISPER_MODEL` | Модель: `whisper-large-v3` или `whisper-large-v3-turbo` | Нет | `whisper-large-v3-turbo` |
    | `LOG_LEVEL` | Уровень логирования: `debug`, `info`, `warning`, `error`, `critical` | Нет | `info` |

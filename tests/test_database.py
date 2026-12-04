@@ -2,7 +2,9 @@ import asyncio
 import tempfile
 
 from collections.abc import AsyncGenerator
+from datetime import UTC, datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -105,8 +107,8 @@ class TestDatabase:
         cfg = Config(str(Path(__file__).resolve().parents[1] / "alembic.ini"))
         async with self.db.engine.begin() as connection:
             tables = await connection.run_sync(lambda c: inspect(c).get_table_names())
-            assert tables == ["alembic_version", "users"]
-            assert await connection.scalar(text("SELECT version_num FROM alembic_version")) == "0002"
+            assert tables == ["alembic_version", "transcriptions", "users"]
+            assert await connection.scalar(text("SELECT version_num FROM alembic_version")) == "0003"
 
             def check(c):
                 cfg.attributes["connection"] = c
@@ -166,15 +168,127 @@ class TestDatabase:
             assert (user.username, user.full_name) == (f"user{user_id}", f"User {user_id}")
 
     async def test_pagination_clamps_deleted_last_page(self):
-        for user_id in range(200, 209):
+        for user_id in range(200, 206):
             await self.db.add_user(user_id, active=True)
         page = await self.db.list_users(1)
-        assert (page.total, page.pages, page.page) == (9, 2, 1)
-        assert [u.telegram_id for u in page.users] == [208]
-        await self.db.remove_user(208)
+        assert (page.total, page.pages, page.page) == (6, 2, 1)
+        assert [u.telegram_id for u in page.users] == [205]
+        await self.db.remove_user(205)
         page = await self.db.list_users(1)
-        assert (page.total, page.pages, page.page) == (8, 1, 0)
-        assert [u.telegram_id for u in page.users] == list(range(200, 208))
+        assert (page.total, page.pages, page.page) == (5, 1, 0)
+        assert [u.telegram_id for u in page.users] == list(range(200, 205))
+
+    @pytest.mark.parametrize("active", [True, False])
+    async def test_default_pages_contain_five_users(self, active):
+        for user_id in range(200, 211):
+            await self.db.add_user(user_id, active=active)
+        first = await self.db.list_users(0, active=active)
+        last = await self.db.list_users(2, active=active)
+        assert (first.total, first.pages, len(first.users)) == (11, 3, 5)
+        assert [u.telegram_id for u in last.users] == [210]
+
+    async def test_stats_use_moscow_month_and_keep_history_after_revoke_and_restart(self):
+        await self.db.add_user(222, active=True)
+        for message_id, (created_at, success) in enumerate(
+            [
+                (datetime(2026, 11, 30, 20, 59, 59, tzinfo=UTC), True),
+                (datetime(2026, 11, 30, 21, tzinfo=UTC), False),
+                (datetime(2026, 12, 31, 20, 59, 59, tzinfo=UTC), True),
+                (datetime(2026, 12, 31, 21, tzinfo=UTC), True),
+            ],
+            start=1,
+        ):
+            await self.db.record_transcription(222, 222, message_id, created_at=created_at, success=success)
+        await self.db.record_transcription(333, 333, 1, created_at=datetime(2026, 12, 4, tzinfo=UTC), success=False)
+        await self.db.remove_user(222)
+        await self.db.close()
+        self.db = Database(self.path)
+        await self.db.migrate()
+        summary = await self.db.get_stats(user_id=222, now=datetime(2026, 12, 4, tzinfo=UTC))
+        assert (summary.all_time.total, summary.all_time.successful, summary.all_time.failed) == (4, 3, 1)
+        assert (summary.month.total, summary.month.successful, summary.month.failed) == (2, 1, 1)
+        assert summary.month_label == "Декабрь 2026"
+        january = await self.db.get_stats(user_id=222, now=datetime(2027, 1, 1, tzinfo=UTC))
+        assert (january.month.total, january.month.successful, january.month.failed) == (1, 1, 0)
+        assert january.month_label == "Январь 2027"
+        global_stats = await self.db.get_stats(now=datetime(2026, 12, 4, tzinfo=UTC))
+        assert (global_stats.all_time.total, global_stats.all_time.failed) == (5, 2)
+        assert (global_stats.month.total, global_stats.month.failed) == (3, 2)
+
+    async def test_completed_message_is_counted_once_and_chats_are_distinct(self):
+        created_at = datetime(2026, 12, 4, tzinfo=UTC)
+        await asyncio.gather(
+            *(self.db.record_transcription(222, 222, 10, created_at=created_at, success=True) for _ in range(4))
+        )
+        await self.db.record_transcription(222, 222, 10, created_at=created_at, success=False)
+        await self.db.record_transcription(222, -100, 10, created_at=created_at, success=False)
+        stats = await self.db.get_stats(user_id=222, now=created_at)
+        assert (stats.all_time.total, stats.all_time.successful, stats.all_time.failed) == (2, 1, 1)
+
+    async def test_report_sorts_and_paginates_in_database_including_deleted_users(self):
+        now = datetime(2026, 12, 4, tzinfo=UTC)
+        for index, user_id in enumerate(range(200, 211), start=1):
+            await self.db.add_user(user_id, active=True)
+            await self.db.update_profile(user_id, f"user{user_id}", f"User {user_id}")
+            for message_id in range(index):
+                await self.db.record_transcription(user_id, user_id, message_id, created_at=now, success=True)
+        await self.db.remove_user(210)
+        first = await self.db.list_user_stats(0, now=now)
+        assert (first.total, first.pages, first.page) == (11, 3, 0)
+        assert [u.user_id for u in first.users] == [210, 209, 208, 207, 206]
+        assert first.users[0].username is None
+        assert first.users[0].counts.total == 11
+        last = await self.db.list_user_stats(99, now=now)
+        assert (last.page, last.pages) == (2, 3)
+        assert [u.user_id for u in last.users] == [200]
+        assert last.users[0].username == "user200"
+        empty = await self.db.list_user_stats(10, now=datetime(2027, 1, 2, tzinfo=UTC))
+        assert (empty.users, empty.total, empty.page, empty.pages) == ([], 0, 0, 1)
+        all_time = await self.db.list_user_stats(0, monthly=False, now=datetime(2027, 1, 2, tzinfo=UTC))
+        assert all_time.total == 11
+
+    async def test_stats_sort_ties_by_id_and_missing_user_has_zero_counts(self):
+        now = datetime(2026, 12, 4, tzinfo=UTC)
+        for user_id in [333, 222]:
+            await self.db.record_transcription(user_id, user_id, 1, created_at=now, success=False)
+        result = await self.db.list_user_stats(0, now=now)
+        assert [u.user_id for u in result.users] == [222, 333]
+        assert [(u.counts.total, u.counts.successful, u.counts.failed) for u in result.users] == [(1, 0, 1), (1, 0, 1)]
+        missing = await self.db.get_stats(user_id=999, now=now)
+        assert (missing.all_time.total, missing.month.total) == (0, 0)
+
+    @pytest.mark.parametrize(
+        ("timezone", "expected"),
+        [("Europe/Moscow", (3, 1, 2)), ("UTC", (2, 1, 1)), ("America/New_York", (2, 2, 0))],
+    )
+    async def test_configured_timezone_controls_summary_and_report_including_dst(self, timezone, expected):
+        await self.db.close()
+        self.db = Database(self.path, timezone=ZoneInfo(timezone))
+        events = [
+            (datetime(2026, 2, 28, 22, tzinfo=UTC), False),
+            (datetime(2026, 3, 1, 4, 59, tzinfo=UTC), False),
+            (datetime(2026, 3, 1, 5, tzinfo=UTC), True),
+            (datetime(2026, 4, 1, 3, 59, tzinfo=UTC), True),
+            (datetime(2026, 4, 1, 4, tzinfo=UTC), False),
+        ]
+        for message_id, (created_at, success) in enumerate(events):
+            await self.db.record_transcription(222, 222, message_id, created_at=created_at, success=success)
+        now = datetime(2026, 3, 15, tzinfo=UTC)
+        summary = await self.db.get_stats(now=now)
+        assert (summary.month.total, summary.month.successful, summary.month.failed) == expected
+        assert (summary.all_time.total, summary.all_time.successful, summary.all_time.failed) == (5, 2, 3)
+        assert summary.month_label == "Март 2026"
+        report = await self.db.list_user_stats(0, now=now)
+        counts = report.users[0].counts
+        assert (counts.total, counts.successful, counts.failed) == expected
+        assert report.period_label == "Март 2026"
+
+    async def test_month_label_uses_configured_timezone_at_month_boundary(self):
+        await self.db.close()
+        self.db = Database(self.path, timezone=ZoneInfo("America/New_York"))
+        now = datetime(2026, 3, 1, 2, tzinfo=UTC)
+        assert (await self.db.get_stats(now=now)).month_label == "Февраль 2026"
+        assert (await self.db.list_user_stats(0, now=now)).period_label == "Февраль 2026"
 
     async def test_invalid_ids_are_rejected_and_schema_enforces_positive_id(self):
         for user_id in [0, -1, 2**63]:

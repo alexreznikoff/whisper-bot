@@ -21,6 +21,7 @@ from aiogram.types import (
 
 from app.config import MAX_USER_ID
 from app.database import Database
+from app.statistics import PAGE_SIZE, format_counts, format_summary
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +41,7 @@ async def configure_admin_commands(bot: Bot, admin_id: int) -> None:
                 BotCommand(command="add", description="Добавить пользователя"),
                 BotCommand(command="users", description="Пользователи"),
                 BotCommand(command="requests", description="Заявки на доступ"),
+                BotCommand(command="stats", description="Статистика"),
             ],
             scope=BotCommandScopeChat(chat_id=admin_id),
         )
@@ -68,6 +70,71 @@ class UserAction(CallbackData, prefix="users"):
     action: Action
     user_id: int = 0
     page: int = 0
+
+
+class StatsAction(StrEnum):
+    SUMMARY = "summary"
+    USERS = "users"
+    NOOP = "noop"
+
+
+class StatsCallback(CallbackData, prefix="stats"):
+    action: StatsAction
+    monthly: bool = True
+    page: int = 0
+
+
+def stats_button(text: str, action: StatsAction, *, monthly: bool = True, page: int = 0) -> InlineKeyboardButton:
+    return InlineKeyboardButton(
+        text=text, callback_data=StatsCallback(action=action, monthly=monthly, page=page).pack()
+    )
+
+
+async def show_stats(message: Message, database: Database, *, edit=False):
+    summary = await database.get_stats()
+    text = f"<b>Статистика бота</b>\n\n{format_summary(summary)}"
+    markup = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [stats_button("По пользователям", StatsAction.USERS)],
+            [stats_button("Обновить", StatsAction.SUMMARY)],
+        ]
+    )
+    if edit:
+        await edit_message(message, text, reply_markup=markup, parse_mode=ParseMode.HTML)
+    else:
+        await message.answer(text, reply_markup=markup, parse_mode=ParseMode.HTML)
+
+
+async def show_user_stats(message: Message, database: Database, page: int = 0, *, monthly=True):
+    result = await database.list_user_stats(page, monthly=monthly)
+    lines = ["<b>Статистика по пользователям</b>", f"<b>{result.period_label}</b>"]
+    if result.total:
+        first = result.page * PAGE_SIZE + 1
+        last = first + len(result.users) - 1
+        lines.append(f"Пользователи {first}–{last} из {result.total}")
+        for user in result.users:
+            identity = f"@{user.username}" if user.username else " ".join((user.full_name or "").split())
+            lines.extend(["", f"<b>{escape(identity or str(user.user_id))}</b>", format_counts(user.counts)])
+    else:
+        lines.extend(["", "За этот период обработок нет."])
+    rows = [
+        [
+            stats_button("✓ Этот месяц" if monthly else "Этот месяц", StatsAction.USERS),
+            stats_button("Всё время" if monthly else "✓ Всё время", StatsAction.USERS, monthly=False),
+        ]
+    ]
+    if result.pages > 1:
+        navigation = []
+        if result.page:
+            navigation.append(stats_button("◀ Назад", StatsAction.USERS, monthly=monthly, page=result.page - 1))
+        navigation.append(stats_button(f"{result.page + 1} / {result.pages}", StatsAction.NOOP))
+        if result.page + 1 < result.pages:
+            navigation.append(stats_button("Далее ▶", StatsAction.USERS, monthly=monthly, page=result.page + 1))
+        rows.append(navigation)
+    rows.append([stats_button("Назад к сводке", StatsAction.SUMMARY)])
+    await edit_message(
+        message, "\n".join(lines), reply_markup=InlineKeyboardMarkup(inline_keyboard=rows), parse_mode=ParseMode.HTML
+    )
 
 
 def button(text: str, action: Action, *, user_id: int = 0, page: int = 0) -> InlineKeyboardButton:
@@ -198,6 +265,8 @@ async def _view_user(
     if user.username:
         lines.append(f"@{escape(user.username)}")
     lines.append(f"Telegram ID: <code>{user.telegram_id}</code>")
+    summary = await database.get_stats(user_id=user_id)
+    lines.extend(["", format_summary(summary)])
     if user.username:
         link = InlineKeyboardButton(text="Открыть чат", url=f"https://t.me/{user.username}")
     else:
@@ -279,6 +348,14 @@ def create_admin_router(admin_id: int) -> Router:
         await state.clear()
         await message.answer("Действие отменено.")
 
+    @router.message(Command("stats"))
+    async def statistics(message: Message, state: FSMContext, database: Database):
+        await state.clear()
+        user = message.from_user
+        if user is not None:
+            await database.update_profile(user.id, user.username, user.full_name)
+        await show_stats(message, database)
+
     @router.message(AddUser.waiting_for_id)
     async def receive_id(message: Message, state: FSMContext, database: Database):
         text = (message.text or "").strip()
@@ -338,5 +415,31 @@ def create_admin_router(admin_id: int) -> Router:
                 await _revoke_user(query, message, state, callback_data, database, admin_id)
             case Action.ACTIVATE:
                 await _activate_user(query, message, state, callback_data, database, admin_id)
+
+    @router.callback_query(StatsCallback.filter())
+    async def handle_stats_action(
+        query: CallbackQuery,
+        callback_data: StatsCallback,
+        database: Database,
+        state: FSMContext | None = None,
+    ):
+        message = query.message
+        if query.from_user.id != admin_id or message is None or message.chat.type != ChatType.PRIVATE or state is None:
+            return
+        if not isinstance(message, Message):
+            await query.answer("Сообщение устарело. Открой /stats заново.", show_alert=True)
+            return
+        if callback_data.action == StatsAction.NOOP:
+            await query.answer()
+            return
+        await state.clear()
+        user = query.from_user
+        await database.update_profile(user.id, user.username, user.full_name)
+        await query.answer()
+        match callback_data.action:
+            case StatsAction.SUMMARY:
+                await show_stats(message, database, edit=True)
+            case StatsAction.USERS:
+                await show_user_stats(message, database, callback_data.page, monthly=callback_data.monthly)
 
     return router
